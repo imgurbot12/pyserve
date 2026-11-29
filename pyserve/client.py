@@ -4,6 +4,7 @@ PyServe Socket Client Utilities
 import socket
 import asyncio
 from abc import abstractmethod
+from ssl import SSLContext, SSLSession
 from typing import Awaitable, Optional, Protocol, Tuple, TypeVar, Union
 from typing_extensions import Self
 
@@ -21,7 +22,8 @@ class AbstractClient(Protocol):
     """
     Abstract async socket client
     """
-    socket: socket.socket
+    socket:  socket.socket
+    timeout: Optional[float]
 
     async def __aenter__(self) -> Self:
         return self
@@ -36,6 +38,19 @@ class AbstractClient(Protocol):
         """
         inner = co if timeout is None else asyncio.wait_for(co, timeout)
         return await inner
+
+    def set_timeout(self, timeout: Optional[float] = None) -> None:
+        """
+        Configure global socket timeout for read/write operations
+        """
+        self.timeout = timeout
+
+    def bind_interface(self, interface: bytes) -> None:
+        """
+        Bind socket to a particular interface
+        """
+        self.socket.setsockopt(
+            socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface)
 
     @abstractmethod
     async def connect(self, addr: RawAddr):
@@ -66,6 +81,17 @@ class TcpAsyncClient(AbstractClient):
         self.socket  = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.timeout = timeout
         self.socket.setblocking(False)
+
+    def wrap_ssl(self,
+        ctx:             SSLContext,
+        server_hostname: Union[str, bytes, None] = None,
+        session:         Optional[SSLSession] = None,
+    ) -> None:
+        """
+        Wrap socket in SSL context and complete handshake
+        """
+        self.socket = ctx.wrap_socket(self.socket,
+            server_hostname=server_hostname, session=session)
 
     async def connect(self, addr: RawAddr):
         """
