@@ -13,8 +13,37 @@ from .abc import RawAddr
 #** Variables **#
 __all__ = ['AbstractClient', 'TcpAsyncClient', 'UdpAsyncClient']
 
-T     = TypeVar('T')
-Bytes = Union[bytes, bytearray, memoryview]
+T        = TypeVar('T')
+Bytes    = Union[bytes, bytearray, memoryview]
+SockPair = Tuple[asyncio.StreamReader, asyncio.StreamWriter]
+
+#** Function **#
+
+async def backported_start_tls(
+    writer:     asyncio.StreamWriter,
+    sslcontext: SSLContext, *,
+    server_hostname:       Optional[str]   = None,
+    ssl_handshake_timeout: Optional[float] = None,
+    ssl_shutdown_timeout:  Optional[float] = None,
+):
+    """
+    Backported StartTLS
+
+    Method is not available until py3.11 but this library supports py3.8
+    Source (https://github.com/python/cpython/blob/3.14/Lib/asyncio/streams.py)
+    """
+    loop:      asyncio.AbstractEventLoop    = getattr(writer, '_loop')
+    protocol:  asyncio.StreamReaderProtocol = getattr(writer, '_protocol')
+    transport: asyncio.Transport            = getattr(writer, '_transport')
+    server_side = getattr(protocol, '_client_connected_cb') is not None
+    await writer.drain()
+    new_transport = await loop.start_tls(
+        transport, protocol, sslcontext,
+        server_side=server_side, server_hostname=server_hostname,
+        ssl_handshake_timeout=ssl_handshake_timeout,
+        ssl_shutdown_timeout=ssl_shutdown_timeout)
+    setattr(writer, '_transport', new_transport)
+    getattr(protocol, '_replace_transport')(new_transport)
 
 #** Classes **#
 
@@ -72,58 +101,90 @@ class TcpAsyncClient(AbstractClient):
     """
     Simple async TCP client implementation
     """
-    __slots__ = ('loop', 'socket', 'timeout')
+    __slots__ = ('loop', 'timeout', 'rw', 'force_proto')
 
-    socket: socket.socket
+    rw: Optional[SockPair]
 
-    def __init__(self, timeout: Optional[float] = None):
-        self.loop    = asyncio.get_running_loop()
-        self.socket  = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.timeout = timeout
+    def __init__(self,
+        timeout: Optional[float] = None, force_proto: bool = True):
+        self.loop        = asyncio.get_running_loop()
+        self.timeout     = timeout
+        self.socket      = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.rw          = None
+        self.force_proto = force_proto
         self.socket.setblocking(False)
 
-    def wrap_ssl(self,
+    def _socket(self) -> SockPair:
+        """
+        Retrieve socket reader/writer pair once connected
+        """
+        if self.rw is None:
+            raise ConnectionError('Not connected')
+        return self.rw
+
+    async def wrap_ssl(self,
         ctx:             SSLContext,
-        server_hostname: Union[str, bytes, None] = None,
-        session:         Optional[SSLSession] = None,
+        server_hostname: Optional[str] = None,
     ) -> None:
         """
         Wrap socket in SSL context and complete handshake
         """
-        self.socket = ctx.wrap_socket(self.socket,
-            server_hostname=server_hostname, session=session)
+        _, writer = self._socket()
+        if hasattr(writer, 'start_tls'):
+            await writer.start_tls(
+                sslcontext=ctx,
+                server_hostname=server_hostname,
+                ssl_handshake_timeout=self.timeout,
+            )
+        else:
+            await backported_start_tls(
+                writer=writer,
+                sslcontext=ctx,
+                server_hostname=server_hostname,
+                ssl_handshake_timeout=self.timeout,
+            )
 
     async def connect(self, addr: RawAddr):
         """
         Connect to the TCP server at the specified address
         """
+        if self.rw is not None:
+            raise ConnectionError('Already connected')
         await self.loop.sock_connect(self.socket, addr)
+        self.rw = await asyncio.open_connection(
+            sock=self.socket)
 
     async def recv(self, nbytes: int, timeout: Optional[float] = None) -> bytes:
         """
         Receive a response from the TCP server
         """
-        task = self.loop.sock_recv(self.socket, nbytes)
+        reader, _ = self._socket()
+        task      =  reader.read(nbytes) \
+            if self.force_proto else \
+            self.loop.sock_recv(self.socket, nbytes)
         return await self._wait(task, timeout or self.timeout)
 
     async def send(self, data: Bytes, timeout: Optional[float] = None) -> None:
         """
         Send data to the TCP server
         """
-        task = self.loop.sock_sendall(self.socket, data)
-        return await self._wait(task, timeout or self.timeout)
+        if self.force_proto:
+            _, writer = self._socket()
+            writer.write(data)
+        else:
+            task = self.loop.sock_sendall(self.socket, data)
+            await self._wait(task, timeout or self.timeout)
 
     def close(self):
         """
         Close socket connection and client
         """
-        if self.socket._closed:
+        if self.rw is None:
             return
-        try:
-            self.socket.shutdown(socket.SHUT_RDWR)
-        except:
-            pass
+        _, writer = self.rw
+        writer.close()
         self.socket.close()
+        self.rw = None
 
 class UdpAsyncClient(AbstractClient):
     """
@@ -131,14 +192,15 @@ class UdpAsyncClient(AbstractClient):
     """
     __slots__ = ('loop', 'socket', 'timeout', '_addr', '_dgram')
 
-    def __init__(self, timeout: Optional[float] = None, force_dgram: bool = True):
+    def __init__(self,
+        timeout: Optional[float] = None, force_proto: bool = True):
         self.loop    = asyncio.get_running_loop()
         self.socket  = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.timeout = timeout
         self.socket.setblocking(False)
         self._addr  = None
         self._dgram = None \
-            if hasattr(self.loop, 'sock_recvfrom') and not force_dgram else \
+            if hasattr(self.loop, 'sock_recvfrom') and not force_proto else \
             _UdpClientBackport(self.loop, self.socket)
 
     def _getaddr(self, addr: Optional[RawAddr]) -> RawAddr:
